@@ -3,6 +3,7 @@ package ttml
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -244,6 +245,7 @@ const (
 	mintMinTTL        = 60 * time.Second
 	mintMaxTTL        = 3600 * time.Second
 	mintRefreshBuffer = 15 * time.Second // re-mint this long before expiry
+	mintFailureHold   = 10 * time.Second
 )
 
 type mintedBearer struct {
@@ -252,9 +254,13 @@ type mintedBearer struct {
 	storefrontID string
 }
 
+// ErrMintUnavailable stops search falling back to the accounts, which cannot carry the search load.
+var ErrMintUnavailable = errors.New("mint unavailable")
+
 var (
 	minted       mintedBearer
 	mintedExpiry time.Time
+	mintFailedAt time.Time
 	mintedMu     sync.RWMutex
 )
 
@@ -426,10 +432,14 @@ func getMintedBearer() (mintedBearer, error) {
 		mintedMu.RUnlock()
 		return cached, nil
 	}
+	cached, held, heldErr := mintHeld()
 	mintedMu.RUnlock()
 
 	if mintTokenURL == "" {
 		return mintedBearer{}, fmt.Errorf("mint url not configured")
+	}
+	if held {
+		return cached, heldErr
 	}
 
 	mintedMu.Lock()
@@ -438,51 +448,79 @@ func getMintedBearer() (mintedBearer, error) {
 	if minted.token != "" && time.Now().Add(mintRefreshBuffer).Before(mintedExpiry) {
 		return minted, nil
 	}
-
-	req, err := http.NewRequest("GET", mintTokenURL, nil)
-	if err != nil {
-		return mintedBearer{}, err
+	if cached, held, heldErr := mintHeld(); held {
+		return cached, heldErr
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", mintUserAgent)
 
 	if err := getOutbound().acquireMint(); err != nil {
 		return mintedBearer{}, err
 	}
 
+	mb, ttl, err := fetchMintedBearer()
+	if err != nil {
+		mintFailedAt = time.Now()
+		if minted.token != "" && time.Now().Before(mintedExpiry) {
+			log.Warnf("%s Mint refresh failed, using unexpired bearer: %v", logcolors.LogBearerToken, err)
+			return minted, nil
+		}
+		return mintedBearer{}, fmt.Errorf("%w: %v", ErrMintUnavailable, err)
+	}
+
+	minted = mb
+	mintedExpiry = time.Now().Add(ttl)
+	log.Infof("%s Minted search bearer for storefront %s (ttl %v)", logcolors.LogBearerToken, mb.storefront, ttl)
+	return minted, nil
+}
+
+// mintHeld reports whether a recent mint failure holds off the minter. Caller holds mintedMu.
+func mintHeld() (mintedBearer, bool, error) {
+	if time.Since(mintFailedAt) >= mintFailureHold {
+		return mintedBearer{}, false, nil
+	}
+	if minted.token != "" && time.Now().Before(mintedExpiry) {
+		return minted, true, nil
+	}
+	return mintedBearer{}, true, fmt.Errorf("%w: failed within the last %s", ErrMintUnavailable, mintFailureHold)
+}
+
+func fetchMintedBearer() (mintedBearer, time.Duration, error) {
+	req, err := http.NewRequest("GET", mintTokenURL, nil)
+	if err != nil {
+		return mintedBearer{}, 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", mintUserAgent)
+
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return mintedBearer{}, fmt.Errorf("mint request failed: %w", err)
+		return mintedBearer{}, 0, fmt.Errorf("mint request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return mintedBearer{}, fmt.Errorf("mint returned status %d", resp.StatusCode)
+		return mintedBearer{}, 0, fmt.Errorf("mint returned status %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return mintedBearer{}, fmt.Errorf("failed to read mint response: %w", err)
+		return mintedBearer{}, 0, fmt.Errorf("failed to read mint response: %w", err)
 	}
 
 	var mr mintResponse
 	if err := json.Unmarshal(body, &mr); err != nil {
-		return mintedBearer{}, fmt.Errorf("failed to parse mint response: %w", err)
+		return mintedBearer{}, 0, fmt.Errorf("failed to parse mint response: %w", err)
 	}
 	if mr.Token == "" {
-		return mintedBearer{}, fmt.Errorf("mint response missing token")
+		return mintedBearer{}, 0, fmt.Errorf("mint response missing token")
 	}
 
 	storefront := mintedStorefrontCode(mr.StorefrontID)
 	if storefront == "" {
-		return mintedBearer{}, fmt.Errorf("mint returned unmappable storefront %q", mr.StorefrontID)
+		return mintedBearer{}, 0, fmt.Errorf("mint returned unmappable storefront %q", mr.StorefrontID)
 	}
 
-	minted = mintedBearer{token: mr.Token, storefront: storefront, storefrontID: mr.StorefrontID}
-	mintedExpiry = time.Now().Add(clampMintTTL(mr.CacheTTLSeconds))
-	log.Infof("%s Minted search bearer for storefront %s (ttl %v)", logcolors.LogBearerToken, storefront, clampMintTTL(mr.CacheTTLSeconds))
-	return minted, nil
+	return mintedBearer{token: mr.Token, storefront: storefront, storefrontID: mr.StorefrontID}, clampMintTTL(mr.CacheTTLSeconds), nil
 }
 
 // StartBearerTokenMonitor fetches the initial bearer token and storefronts synchronously,

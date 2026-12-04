@@ -14,6 +14,7 @@ func resetMintedToken() {
 	mintedMu.Lock()
 	minted = mintedBearer{}
 	mintedExpiry = time.Time{}
+	mintFailedAt = time.Time{}
 	mintedMu.Unlock()
 }
 
@@ -243,5 +244,81 @@ func TestSearchTwoLane_ThrottledMintedLaneDoesNotSpendAccount(t *testing.T) {
 	limiter.account.mu.Unlock()
 	if tokens < 10 {
 		t.Errorf("account bucket has %.2f tokens, want 10: throttled minted search fell back to the account lane", tokens)
+	}
+}
+
+func TestSearchTwoLane_MintDownDoesNotSpendAccount(t *testing.T) {
+	resetMintedToken()
+	defer resetMintedToken()
+
+	var mintCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&mintCalls, 1)
+		w.WriteHeader(521)
+	}))
+	defer srv.Close()
+
+	oldURL := mintTokenURL
+	mintTokenURL = srv.URL
+	defer func() { mintTokenURL = oldURL }()
+
+	now := time.Now()
+	limiter := &outboundLimiter{
+		account: newTokenBucket(2, 10, now),
+		minted:  newTokenBucket(5, 20, now),
+		scrape:  newTokenBucket(1, 5, now),
+		mint:    newTokenBucket(4, 6, now),
+		maxWait: 10 * time.Millisecond,
+	}
+	getOutbound()
+	oldLimiter := outboundInst
+	outboundInst = limiter
+	defer func() { outboundInst = oldLimiter }()
+
+	account := MusicAccount{NameID: "Billie"}
+	for i := 0; i < 3; i++ {
+		_, _, _, err := searchTwoLane("song artist", "us", "song", "artist", "", 0, account, false)
+		if !errors.Is(err, ErrMintUnavailable) {
+			t.Fatalf("call %d: err = %v, want ErrMintUnavailable", i, err)
+		}
+	}
+
+	limiter.account.mu.Lock()
+	tokens := limiter.account.tokens
+	limiter.account.mu.Unlock()
+	if tokens < 10 {
+		t.Errorf("account bucket has %.2f tokens, want 10: mint outage fell back to the account lane", tokens)
+	}
+	if n := atomic.LoadInt32(&mintCalls); n != 1 {
+		t.Errorf("minter called %d times, want 1: a recent mint failure must short-circuit later calls", n)
+	}
+}
+
+func TestGetMintedBearer_FailedRefreshKeepsUnexpiredToken(t *testing.T) {
+	resetMintedToken()
+	defer resetMintedToken()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	oldURL := mintTokenURL
+	mintTokenURL = srv.URL
+	defer func() { mintTokenURL = oldURL }()
+
+	mintedMu.Lock()
+	minted = mintedBearer{token: "still-valid", storefront: "us", storefrontID: "143441-1,29"}
+	mintedExpiry = time.Now().Add(mintRefreshBuffer / 2)
+	mintedMu.Unlock()
+
+	for i := 0; i < 2; i++ {
+		mb, err := getMintedBearer()
+		if err != nil {
+			t.Fatalf("call %d: err = %v, want the unexpired token", i, err)
+		}
+		if mb.token != "still-valid" {
+			t.Errorf("call %d: token = %q, want %q", i, mb.token, "still-valid")
+		}
 	}
 }
