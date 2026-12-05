@@ -126,7 +126,7 @@ func FetchTTMLLyrics(songName, artistName, albumName string, durationMs int, pri
 		log.Infof("%s Starting with account %s | Query: %s", logcolors.LogRequest, logcolors.Account(account.NameID), query)
 	}
 
-	// Minted lane first (no account spent); account lane only on mint/request failure.
+	// Minted lane first (no account spent); account lane only when the minted request fails.
 	track, score, workingAccount, err := searchTwoLane(query, storefront, songName, artistName, albumName, durationMs, account, priority)
 	if err != nil {
 		return "", 0, 0.0, nil, fmt.Errorf("search failed: %v", err)

@@ -572,8 +572,8 @@ func searchTrackMinted(query, songName, artistName, albumName string, durationMs
 }
 
 // searchTwoLane tries the minted-bearer lane first and falls back to the account
-// (media-user-token) lane only when minting or the minted request fails. A
-// throttled minted lane never falls back, because the spill quarantines every account. A
+// (media-user-token) lane only when the minted request fails. A throttled minted
+// lane or an unavailable minter never falls back, because the spill quarantines every account. A
 // successful minted round-trip that finds no match is returned as-is (no
 // fallback), so a scarce account is never spent re-running the same query. The
 // returned account is the one to use for any subsequent Apple lyrics fetch; the
@@ -587,7 +587,7 @@ func searchTwoLane(query, storefront, songName, artistName, albumName string, du
 		log.Infof("%s Matched via minted bearer, no subscriber account spent", logcolors.LogSearch)
 		return track, score, account, nil
 	}
-	if errors.Is(err, ErrThrottled) {
+	if errors.Is(err, ErrThrottled) || errors.Is(err, ErrMintUnavailable) {
 		return nil, 0.0, account, err
 	}
 
